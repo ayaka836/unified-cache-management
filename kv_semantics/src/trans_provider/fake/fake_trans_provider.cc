@@ -92,6 +92,16 @@ std::uint64_t KeyHash(const CacheKey& key)
     return hash;
 }
 
+std::uint64_t PayloadDigest(const std::vector<char>& buffer)
+{
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const auto byte : buffer) {
+        hash ^= static_cast<unsigned char>(byte);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
 std::string KeyFileName(const CacheKey& key)
 {
     std::ostringstream stream;
@@ -326,6 +336,10 @@ FakeTransProviderConfig MakeFakeTransProviderConfig(const TransportConfig& confi
     if (workerIter != config.attrs.end()) {
         fakeConfig.workerThreads = static_cast<std::size_t>(std::stoull(workerIter->second));
     }
+    auto verifyIter = config.attrs.find("fake_backend.verify_data");
+    if (verifyIter != config.attrs.end()) {
+        fakeConfig.verifyData = verifyIter->second == "1" || verifyIter->second == "true";
+    }
     return fakeConfig;
 }
 
@@ -333,12 +347,22 @@ FakeTransProvider::FakeTransProvider(FakeTransProviderConfig config)
     : config_(std::move(config)),
       workerPool_(std::make_unique<WorkerPool>(*this, config_.workerThreads))
 {
+    const auto configuredDevice = config_.deviceId;
+    const auto callerDevice = device_.CurrentDeviceId();
+    // Reuse the inference worker's device without replacing its context.
+    config_.deviceId = callerDevice >= 0 ? callerDevice : std::max(config_.deviceId, int32_t{0});
     if (config_.completeImmediately) {
         KV_INFO(
             "Fake provider immediate completion is enabled; requests bypass fake-backend "
             "execution and Exist requests report all keys as missing");
     }
-    if (SetupDeviceRuntime().ok()) { trans_ = device_.MakeTrans(); }
+    if (SetupDeviceRuntime().ok()) {
+        trans_ = device_.MakeTrans();
+        KV_INFO(
+            "Fake provider uses device_id={} configured_device_id={} store_path={} "
+            "verify_data={}",
+            config_.deviceId, configuredDevice, config_.storePath, config_.verifyData);
+    }
 }
 
 FakeTransProvider::~FakeTransProvider() = default;
@@ -346,8 +370,7 @@ FakeTransProvider::~FakeTransProvider() = default;
 Status FakeTransProvider::SetupDeviceRuntime()
 {
     const auto deviceId = config_.deviceId < 0 ? 0 : config_.deviceId;
-    thread_local std::int32_t readyDeviceId = -1;
-    if (readyDeviceId == deviceId) { return Status::OK(); }
+    if (device_.CurrentDeviceId() == deviceId) { return Status::OK(); }
 
     const auto initStatus = device_.Init();
     if (!initStatus.ok()) {
@@ -361,7 +384,6 @@ Status FakeTransProvider::SetupDeviceRuntime()
                              "ASU fake backend Device::Setup failed: device_id=" +
                                  std::to_string(deviceId) + " message=" + setupStatus.message);
     }
-    readyDeviceId = deviceId;
     return Status::OK();
 }
 
@@ -423,7 +445,16 @@ bool FakeTransProvider::StoreBytes(NodeId nodeId, const CacheKey& key, std::uint
         return false;
     }
     output.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    return output.good();
+    const auto stored = output.good();
+    if (config_.verifyData) {
+        output.close();
+        KV_INFO_UNLIMITED(
+            "FAKE_DATA op=store node={} key={} offset={} length={} addr={:#x} "
+            "device_id={} digest={:016x} io_ok={}",
+            nodeId, CacheKeyToHex(key), offset, length, addr, config_.deviceId,
+            PayloadDigest(buffer), output.good());
+    }
+    return stored;
 }
 
 bool FakeTransProvider::LoadBytes(NodeId nodeId, const CacheKey& key, std::uint32_t offset,
@@ -443,12 +474,26 @@ bool FakeTransProvider::LoadBytes(NodeId nodeId, const CacheKey& key, std::uint3
         return false;
     }
     std::vector<char> buffer(length, 0);
+    std::streamsize readCount = 0;
     input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
     if (input) {
         input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const auto readCount = input.gcount();
+        readCount = input.gcount();
         if (readCount < static_cast<std::streamsize>(length)) {
             std::fill(buffer.begin() + readCount, buffer.end(), 0);
+        }
+    }
+    if (config_.verifyData) {
+        KV_INFO_UNLIMITED(
+            "FAKE_DATA op=load node={} key={} offset={} length={} read_length={} "
+            "addr={:#x} device_id={} digest={:016x}",
+            nodeId, CacheKeyToHex(key), offset, length, readCount, addr, config_.deviceId,
+            PayloadDigest(buffer));
+        if (readCount != static_cast<std::streamsize>(length)) {
+            KV_WARN_UNLIMITED(
+                "FAKE_DATA short_read node={} key={} offset={} length={} "
+                "read_length={} zero_filled={}",
+                nodeId, CacheKeyToHex(key), offset, length, readCount, length - readCount);
         }
     }
     const auto copyStatus =
@@ -459,6 +504,33 @@ bool FakeTransProvider::LoadBytes(NodeId nodeId, const CacheKey& key, std::uint3
             "message={}.",
             nodeId, CacheKeyToHex(key), addr, length, copyStatus.message);
         return false;
+    }
+    if (config_.verifyData) {
+        std::vector<char> readback(length);
+        const auto verified =
+            trans_->DeviceToHost(reinterpret_cast<void*>(addr), readback.data(), length);
+        if (!verified.ok()) {
+            KV_ERROR_UNLIMITED(
+                "FAKE_DATA readback_failed node={} key={} offset={} length={} "
+                "addr={:#x} device_id={} message={}",
+                nodeId, CacheKeyToHex(key), offset, length, addr, config_.deviceId,
+                verified.message);
+        } else {
+            const auto mismatch = std::mismatch(buffer.begin(), buffer.end(), readback.begin());
+            const auto matched = mismatch.first == buffer.end();
+            const auto firstMismatch = matched ? int64_t{-1} : mismatch.first - buffer.begin();
+            KV_INFO_UNLIMITED(
+                "FAKE_DATA op=verify node={} key={} offset={} length={} "
+                "addr={:#x} device_id={} digest={:016x} match={} first_mismatch={}",
+                nodeId, CacheKeyToHex(key), offset, length, addr, config_.deviceId,
+                PayloadDigest(readback), matched, firstMismatch);
+            if (!matched) {
+                KV_ERROR_UNLIMITED(
+                    "FAKE_DATA readback_mismatch node={} key={} offset={} "
+                    "length={} first_mismatch={}",
+                    nodeId, CacheKeyToHex(key), offset, length, firstMismatch);
+            }
+        }
     }
     return true;
 }

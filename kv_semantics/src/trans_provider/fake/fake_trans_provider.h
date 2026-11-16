@@ -43,6 +43,7 @@ struct FakeTransProviderConfig {
     bool completeImmediately{false};
     std::int32_t deviceId{0};
     std::size_t workerThreads{4};
+    bool verifyData{false};  // Log payload digests and read back loaded device buffers.
 };
 
 class FakeTransProvider : public TransProvider {
