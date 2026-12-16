@@ -67,6 +67,7 @@ constexpr std::uint32_t kAlignmentBytes = 512;
 
 constexpr TaskId kInvalidTaskId = 0;
 constexpr MRHandle kInvalidMRHandle = 0;
+constexpr std::uint64_t kInvalidEpoch = static_cast<std::uint64_t>(-1);
 
 enum class StatusCode {
     OK = 0,
@@ -119,13 +120,29 @@ struct Status {
 };
 
 // Per-request namespace and work that must finish before IO dispatch.
-struct IoOptions {
+struct IoContext {
+    IoContext() = default;
+    explicit IoContext(std::string namespaceName) : kvns(std::move(namespaceName)) {}
+    IoContext(std::string namespaceName, std::function<Status()> pre)
+        : kvns(std::move(namespaceName)), prerequisite(std::move(pre))
+    {
+    }
     // Base storage namespace for the request. The client may refine it per engine key
     // using cache group, pool, or pipeline stage information.
     std::string kvns;
+
+    std::uint64_t epoch{kInvalidEpoch};
+
+    // 0 : exact match  1: prefix match  2-255: reserved
+    std::uint8_t queryMatchMode{0};
+
     // Runs once on the client worker; captured resources must remain valid until completion.
     std::function<Status()> prerequisite;
+
+    bool HasEpoch() const noexcept { return epoch != kInvalidEpoch; }
 };
+
+using IoOptions = IoContext;
 
 struct QueryResult {
     std::vector<std::uint8_t> exists;
@@ -242,6 +259,9 @@ enum class SharedProviderMode : std::uint8_t { INDEPENDENT = 0, SHARED = 1 };
 
 enum class InferenceEngine : std::uint8_t { GENERIC = 0, VLLM_ASCEND = 1, SGLANG = 2 };
 
+// Selects the KvClient implementation produced by CreateKvClient(config).
+enum class KvClientBackend : std::uint8_t { ASU_TRANSPORT = 0, NIDS = 1 };
+
 struct KeyResolutionConfig {
     InferenceEngine engine{InferenceEngine::GENERIC};
 };
@@ -250,6 +270,9 @@ struct KvClientConfig {
     // Loads client configuration from a key-value file without initializing a client.
     static Status LoadFromFile(const std::string& configPath, KvClientConfig& config);
 
+    // Chooses the implementation created by CreateKvClient(config). The default keeps the
+    // ASU transport path so existing configurations are unaffected.
+    KvClientBackend backend{KvClientBackend::ASU_TRANSPORT};
     KeyResolutionConfig keyResolution;
     std::string clientId;
     std::vector<std::string> viewServiceAddrs;

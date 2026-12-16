@@ -42,17 +42,17 @@ public:
 
     // Submits an asynchronous existence query and returns a task ID for retrieving its result.
     virtual Status QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                              const IoOptions& options = {}) = 0;
+                              const IoContext& options = IoContext{""}) = 0;
     // Submits asynchronous reads into the supplied buffers and returns a task ID.
     virtual Status LoadAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                             const IoOptions& options = {}) = 0;
+                             const IoContext& options = IoContext{""}) = 0;
     // Submits asynchronous writes. The optional prerequisite runs once on the client worker
     // before dispatch; its error completes the task without IO. Exceptions become INTERNAL_ERROR.
     virtual Status StoreAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                              const IoOptions& options = {}) = 0;
+                              const IoContext& options = IoContext{""}) = 0;
     // Submits asynchronous deletion of the supplied keys and returns a task ID.
     virtual Status DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                               const IoOptions& options = {}) = 0;
+                               const IoContext& options = IoContext{""}) = 0;
 
     // Checks completion without consuming the task, returning true also for an unknown task ID.
     virtual bool Check(TaskId taskId) = 0;
@@ -70,5 +70,13 @@ public:
 
 // Creates a client wired to the default transport and provider factories.
 std::unique_ptr<KvClient> CreateKvClient();
+
+// Creates the NIDS client. The implementation resolves its ABI from a dlopen'd
+// librdma.so, so Init reports UNSUPPORTED when the build or the library cannot
+// provide it.
+std::unique_ptr<KvClient> CreateKvClientNids();
+
+// Creates the implementation selected by KvClientConfig::backend.
+std::unique_ptr<KvClient> CreateKvClient(const KvClientConfig& config);
 
 }  // namespace kv
