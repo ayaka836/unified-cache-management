@@ -1,11 +1,16 @@
 #include <array>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <string>
 #include <unistd.h>
 #include <vector>
 #include "device/accelerator_registry.h"
 #include "storage/external/external_store_backend.h"
+#ifdef KVCLIENT_NIDS_STUB
+#include "nids_stub.h"
+#endif
 
 namespace mooncake {
 namespace {
@@ -25,11 +30,16 @@ public:
     alignas(512) std::array<char, 2048> buffer{};
 };
 
-TEST(MooncakePluginTest, ProviderRoundTrip)
+SimulatedDevice& GetSimulatedDevice()
 {
     static SimulatedDevice device;
     static device::AcceleratorDeviceRegistrar registered(device);
-    auto& bytes = device.buffer;
+    return device;
+}
+
+TEST(MooncakePluginTest, ProviderRoundTrip)
+{
+    auto& bytes = GetSimulatedDevice().buffer;
     alignas(512) std::array<char, 1024> host{};
     auto opened = ExternalStoreBackend::Open(KVCLIENT_MOONCAKE_PLUGIN, KVCLIENT_TEST_CONFIG,
                                              TenantId("tenant"));
@@ -93,5 +103,67 @@ TEST(MooncakePluginTest, ProviderRoundTrip)
     EXPECT_TRUE(backend->UnregisterMemory(bytes.data()));
     EXPECT_TRUE(backend->UnregisterMemory(host.data()));
 }
+
+#ifdef KVCLIENT_NIDS_STUB
+TEST(MooncakePluginTest, NidsBackendSkipsHostRegistrationAndChunksLargeBatches)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    auto& bytes = GetSimulatedDevice().buffer;
+    alignas(512) std::array<char, 1024> host{};
+
+    const auto confPath =
+        std::string(KVCLIENT_TEST_CONFIG) + ".nids." + std::to_string(getpid());
+    {
+        std::ofstream out(confPath);
+        out << "client.backend=nids\n"
+            << "client.client_id=mooncake-nids-test\n"
+            << "inference.engine=vllm_ascend\n"
+            << "nids.main_config_path=/tmp/nids-main.conf\n"
+            << "nids.library_path=" << KVCLIENT_NIDS_STUB << "\n"
+            << "nids.max_io_count=2\n"
+            << "client.namespace_value_sizes=tenant_group0_pp0:1536\n";
+    }
+
+    auto opened =
+        ExternalStoreBackend::Open(KVCLIENT_MOONCAKE_PLUGIN, confPath, TenantId("tenant"));
+    std::remove(confPath.c_str());
+    ASSERT_TRUE(opened);
+    auto& backend = *opened;
+
+    // Host buffer registration succeeds by skipping NIDS registration while device HBM succeeds.
+    ASSERT_TRUE(backend->RegisterMemory(host.data(), host.size(), "*"));
+    ASSERT_TRUE(backend->RegisterMemory(bytes.data(), bytes.size(), "*"));
+
+    ExternalStoreBackend::TaskOutput output;
+    const std::string key0 = "blk0@group:0@pp_rank:0";
+    const std::string key1 = "blk1@group:1@pp_rank:0";
+    // 3 device slices exceed nids.max_io_count=2, exercising plugin sub-batch chunking.
+    const std::vector<std::vector<Slice>> sources{
+        {{bytes.data(), 512}, {bytes.data() + 512, 512}, {bytes.data() + 1024, 512}},
+        {{host.data(), 512}},
+    };
+    auto put = backend->BatchPutAsync({key0, key1}, sources);
+    ASSERT_TRUE(put);
+    auto writes = backend->Wait(*put, output);
+    ASSERT_EQ(writes.size(), 2U);
+    EXPECT_TRUE(writes[0]);
+    // Unregistered host slice is rejected per-key without breaking device writes.
+    EXPECT_FALSE(writes[1]);
+
+    // Simulate NIDS load cache miss (entry status 3 -> ENTRY_KEY_NOT_FOUND -> NOT_FOUND).
+    nids_stub_set_entry_status(3);
+    auto missRead = backend->BatchGetAsync({key0}, {{{bytes.data(), 512}}});
+    ASSERT_TRUE(missRead);
+    auto missStatuses = backend->Wait(*missRead, output);
+    ASSERT_EQ(missStatuses.size(), 1U);
+    ASSERT_FALSE(missStatuses[0]);
+    EXPECT_EQ(missStatuses[0].error(), ErrorCode::OBJECT_NOT_FOUND);
+    nids_stub_set_entry_status(0);
+
+    EXPECT_TRUE(backend->UnregisterMemory(bytes.data()));
+    EXPECT_TRUE(backend->UnregisterMemory(host.data()));
+}
+#endif
 }  // namespace
 }  // namespace mooncake

@@ -909,5 +909,116 @@ TEST(KvClientNidsStandaloneTest, RejectsInvalidShutdownWaiterTimeout)
     EXPECT_TRUE(client->Shutdown().ok());
 }
 
+TEST(KvClientNidsStandaloneTest, VllmAscendKeysGroupByResolvedGnsidWithoutCollision)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    auto config = MakeConfig();
+    config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
+    config.namespaceValueSizes["default_group0_pp0"] = 32768;
+    config.namespaceValueSizes["default_group1_pp0"] = 16384;
+    auto client = CreateKvClient(config);
+    ASSERT_NE(client, nullptr);
+    ASSERT_TRUE(client->Init(config).ok());
+
+    std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kRegionBytes)};
+    std::vector<RegisteredMemory> registered;
+    ASSERT_TRUE(client->RegisterRegions(regions, registered).ok());
+    ASSERT_EQ(registered.size(), 1U);
+
+    auto makeStringBuffer = [&](std::uint64_t addrOffset, const std::string& keyText) {
+        KVBuffer entry{};
+        entry.key = CacheKey::FromString(keyText);
+        entry.buffer.region = MakeRegion(kBaseAddr + addrOffset, kBlockBytes);
+        entry.buffer.handle = registered[0].handle;
+        entry.offset = 0;
+        return entry;
+    };
+
+    const std::string keyG0A = "blockA@group:0@pp_rank:0";
+    const std::string keyG1A = "blockA@group:1@pp_rank:0";
+    const std::string keyG0B = "blockB@group:0@pp_rank:0";
+    std::vector<KVBuffer> entries{
+        makeStringBuffer(0, keyG0A),
+        makeStringBuffer(kBlockBytes, keyG1A),
+        makeStringBuffer(2 * kBlockBytes, keyG0B),
+    };
+
+    IoContext options{"default"};
+    TaskId storeTaskId = kInvalidTaskId;
+    ASSERT_TRUE(client->StoreAsync(entries, storeTaskId, options).ok());
+    TaskResult storeResult;
+    ASSERT_TRUE(client->Wait(storeTaskId, 1000, storeResult).ok());
+    ASSERT_EQ(storeResult.entryStatus.size(), 3U);
+    EXPECT_TRUE(storeResult.entryStatus[0].ok());
+    EXPECT_TRUE(storeResult.entryStatus[1].ok());
+    EXPECT_TRUE(storeResult.entryStatus[2].ok());
+
+    ASSERT_EQ(nids_stub_call_count(), 2U);
+    const auto* call0 = nids_stub_call(0);
+    const auto* call1 = nids_stub_call(1);
+    ASSERT_NE(call0, nullptr);
+    ASSERT_NE(call1, nullptr);
+    EXPECT_EQ(call0->kvnsid, HashNamespace("default_group0_pp0"));
+    EXPECT_EQ(call0->count, 2U);
+    EXPECT_EQ(call1->kvnsid, HashNamespace("default_group1_pp0"));
+    EXPECT_EQ(call1->count, 1U);
+    // Stripped blockA identities share the same 64-bit key_low and rely on distinct kvnsids.
+    EXPECT_EQ(call0->keys_low[0], call1->keys_low[0]);
+    EXPECT_EQ(nids_stub_pending_tasks(), 0U);
+
+    nids_stub_reset();
+    const std::uint8_t bitmap[] = {1};
+    nids_stub_set_exists_bitmap(bitmap, 1);
+    std::vector<CacheKey> queryKeys{CacheKey::FromString(keyG0A), CacheKey::FromString(keyG1A)};
+    TaskId queryTaskId = kInvalidTaskId;
+    ASSERT_TRUE(client->QueryAsync(queryKeys, queryTaskId, options).ok());
+    TaskResult queryResult;
+    ASSERT_TRUE(client->Wait(queryTaskId, 1000, queryResult).ok());
+    ASSERT_EQ(nids_stub_call_count(), 2U);
+    EXPECT_EQ(nids_stub_call(0)->kvnsid, HashNamespace("default_group0_pp0"));
+    EXPECT_EQ(nids_stub_call(1)->kvnsid, HashNamespace("default_group1_pp0"));
+    ASSERT_TRUE(queryResult.queryResult.has_value());
+    EXPECT_EQ(queryResult.queryResult->valueSizes, (std::vector<std::size_t>{32768, 16384}));
+    ASSERT_EQ(queryResult.entryStatus.size(), 2U);
+    EXPECT_EQ(queryResult.entryStatus[0].code, StatusCode::ENTRY_KEY_EXIST);
+    EXPECT_EQ(queryResult.entryStatus[1].code, StatusCode::ENTRY_KEY_EXIST);
+}
+
+TEST(KvClientNidsStandaloneTest, MultiNamespaceLoadMissPreservesPerEntryStatuses)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    auto config = MakeConfig();
+    config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
+    auto client = CreateKvClient(config);
+    ASSERT_TRUE(client->Init(config).ok());
+
+    std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kRegionBytes)};
+    std::vector<RegisteredMemory> registered;
+    ASSERT_TRUE(client->RegisterRegions(regions, registered).ok());
+
+    nids_stub_set_entry_status(3);  // key not found
+    std::vector<KVBuffer> entries;
+    for (int g = 0; g < 2; ++g) {
+        KVBuffer entry{};
+        entry.key = CacheKey::FromString("blockMiss@group:" + std::to_string(g));
+        entry.buffer.region =
+            MakeRegion(kBaseAddr + static_cast<std::uint64_t>(g) * kBlockBytes, kBlockBytes);
+        entry.buffer.handle = registered[0].handle;
+        entries.push_back(std::move(entry));
+    }
+
+    TaskId loadTaskId = kInvalidTaskId;
+    ASSERT_TRUE(client->LoadAsync(entries, loadTaskId, IoContext{"default"}).ok());
+    TaskResult loadResult;
+    const auto status = client->Wait(loadTaskId, 1000, loadResult);
+    EXPECT_EQ(status.code, StatusCode::NOT_FOUND);
+    ASSERT_EQ(loadResult.entryStatus.size(), 2U);
+    EXPECT_EQ(loadResult.entryStatus[0].code, StatusCode::ENTRY_KEY_NOT_FOUND);
+    EXPECT_EQ(loadResult.entryStatus[1].code, StatusCode::ENTRY_KEY_NOT_FOUND);
+    EXPECT_EQ(nids_stub_pending_tasks(), 0U);
+}
+
 }  // namespace
 }  // namespace kv

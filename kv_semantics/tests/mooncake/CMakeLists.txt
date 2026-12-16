@@ -28,4 +28,13 @@ target_compile_definitions(kvclient_mooncake_plugin_test PRIVATE
     KVCLIENT_MOONCAKE_PLUGIN="$<TARGET_FILE:kvclient_mooncake_plugin>"
     KVCLIENT_TEST_CONFIG="${CMAKE_CURRENT_BINARY_DIR}/provider.conf")
 add_dependencies(kvclient_mooncake_plugin_test kvclient_mooncake_plugin)
+if(TARGET nids_abi_stub)
+    target_include_directories(kvclient_mooncake_plugin_test PRIVATE
+        "${KV_NIDS_ABI_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../client/nids_stub")
+    target_link_libraries(kvclient_mooncake_plugin_test PRIVATE nids_abi_stub)
+    target_compile_definitions(kvclient_mooncake_plugin_test PRIVATE
+        KVCLIENT_NIDS_STUB="$<TARGET_FILE:nids_abi_stub>")
+    add_dependencies(kvclient_mooncake_plugin_test nids_abi_stub)
+endif()
 gtest_discover_tests(kvclient_mooncake_plugin_test)

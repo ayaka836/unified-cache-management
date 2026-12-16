@@ -1,10 +1,14 @@
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string>
+#include <vector>
 #include "external_store_plugin.h"
 #include "kv_client.h"
 
@@ -38,16 +42,47 @@ int32_t Code(const kv::Status& status)
 
 struct Backend {
     std::unique_ptr<kv::KvClient> client;
-    kv::IoOptions options;
+    kv::IoContext options;
+    size_t maxIoCount = std::numeric_limits<size_t>::max();
     std::shared_mutex mutex;
     std::map<uintptr_t, kv::RegisteredMemory> regions;
 };
-struct Task {
+struct SubTask {
     kv::TaskId id = kv::kInvalidTaskId;
-    // Input object index for each entry submitted to the SDK.
+    // Input object index for each entry submitted in this SDK sub-batch.
     std::vector<size_t> objectIndices;
+};
+struct Task {
+    std::vector<SubTask> subTasks;
     std::vector<mc_store_result> results;
 };
+
+size_t ResolveMaxIoCount(const kv::KvClientConfig& config)
+{
+    if (config.backend != kv::KvClientBackend::NIDS) {
+        return std::numeric_limits<size_t>::max();
+    }
+    constexpr size_t kDefaultNidsMaxIoCount = 4096;
+    for (const char* key : {"nids.max_io_count", "nids_max_io_count"}) {
+        const auto it = config.attrs.find(key);
+        if (it != config.attrs.end() && !it->second.empty()) {
+            const auto parsed = std::strtoull(it->second.c_str(), nullptr, 0);
+            if (parsed > 0) return static_cast<size_t>(parsed);
+        }
+    }
+    return kDefaultNidsMaxIoCount;
+}
+
+void DrainSubTasks(kv::KvClient& client, std::vector<SubTask>& subTasks) noexcept
+{
+    for (auto& sub : subTasks) {
+        if (sub.id != kv::kInvalidTaskId) {
+            kv::TaskResult ignored;
+            (void)client.Wait(sub.id, 0, ignored);
+            sub.id = kv::kInvalidTaskId;
+        }
+    }
+}
 
 template <class F>
 int32_t Call(F&& fn) noexcept
@@ -73,12 +108,13 @@ int32_t Create(mc_store_string tenant, const char* configPath, void** instance, 
         kv::KvClientConfig config;
         auto status = kv::KvClientConfig::LoadFromFile(configPath, config);
         if (status.ok()) {
-            auto client = kv::CreateKvClient();
+            auto client = kv::CreateKvClient(config);
             status = client->Init(config);
             if (status.ok()) {
                 auto backend = std::make_unique<Backend>();
                 backend->client = std::move(client);
                 backend->options.kvns.assign(tenant.data, tenant.size);
+                backend->maxIoCount = ResolveMaxIoCount(config);
                 *instance = backend.release();
                 return MC_STORE_OK;
             }
@@ -124,6 +160,12 @@ int32_t Register(void* instance, void* addr, size_t size, uint32_t kind, int32_t
         }
         if (!status.ok() || registered.empty()) {
             backend.regions.erase(it);
+            // Device-only backends (such as NIDS) reject host buffers with
+            // BUFFER_NOT_SUPPORTED; ignore host buffers here so Mooncake keeps
+            // its native TE registration without failing client initialization.
+            if (!isDevice && status.code == kv::StatusCode::BUFFER_NOT_SUPPORTED) {
+                return MC_STORE_OK;
+            }
             return status.ok() ? MC_STORE_UNAVAILABLE : Code(status);
         }
         it->second = registered.front();
@@ -188,13 +230,45 @@ int32_t SubmitBatch(void* instance, const mc_store_object* objects, size_t count
         if (!handle) return MC_STORE_INVALID;
         *handle = nullptr;
         if (!instance || (count && !objects)) return MC_STORE_INVALID;
+        auto& backend = *static_cast<Backend*>(instance);
         auto task = std::make_unique<Task>();
         task->results.resize(count);
-        const auto status = enqueue(*static_cast<Backend*>(instance), *task);
-        if (!status.ok()) return Code(status);
+        const auto status = enqueue(backend, *task);
+        if (!status.ok()) {
+            DrainSubTasks(*backend.client, task->subTasks);
+            return Code(status);
+        }
         *handle = task.release();
         return MC_STORE_OK;
     });
+}
+
+template <auto submit, class Item>
+kv::Status SubmitChunked(Backend& backend, const std::vector<Item>& items,
+                         const std::vector<size_t>& objectIndices, Task& task)
+{
+    if (items.empty()) return kv::Status::OK();
+    const size_t chunkLimit = std::max<size_t>(1, backend.maxIoCount);
+    if (items.size() <= chunkLimit) {
+        SubTask sub;
+        sub.objectIndices = objectIndices;
+        auto status = (backend.client.get()->*submit)(items, sub.id, backend.options);
+        if (!status.ok()) return status;
+        task.subTasks.push_back(std::move(sub));
+        return kv::Status::OK();
+    }
+    for (size_t offset = 0; offset < items.size(); offset += chunkLimit) {
+        const size_t end = std::min(items.size(), offset + chunkLimit);
+        std::vector<Item> chunk(items.begin() + static_cast<std::ptrdiff_t>(offset),
+                                items.begin() + static_cast<std::ptrdiff_t>(end));
+        SubTask sub;
+        sub.objectIndices.assign(objectIndices.begin() + static_cast<std::ptrdiff_t>(offset),
+                                 objectIndices.begin() + static_cast<std::ptrdiff_t>(end));
+        auto status = (backend.client.get()->*submit)(chunk, sub.id, backend.options);
+        if (!status.ok()) return status;
+        task.subTasks.push_back(std::move(sub));
+    }
+    return kv::Status::OK();
 }
 
 template <auto submit>
@@ -203,7 +277,9 @@ int32_t SubmitKeys(void* instance, const mc_store_object* objects, size_t count,
 {
     return SubmitBatch(instance, objects, count, handle, [&](Backend& backend, Task& task) {
         std::vector<kv::CacheKey> keys;
+        std::vector<size_t> objectIndices;
         keys.reserve(count);
+        objectIndices.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             auto key = CopyKey(objects[i].key);
             if (!key) {
@@ -211,10 +287,9 @@ int32_t SubmitKeys(void* instance, const mc_store_object* objects, size_t count,
                 continue;
             }
             keys.push_back(std::move(*key));
-            task.objectIndices.push_back(i);
+            objectIndices.push_back(i);
         }
-        if (keys.empty()) return kv::Status::OK();
-        return (backend.client.get()->*submit)(keys, task.id, backend.options);
+        return SubmitChunked<submit>(backend, keys, objectIndices, task);
     });
 }
 
@@ -224,6 +299,7 @@ int32_t SubmitIo(void* instance, const mc_store_object* objects, size_t count, v
 {
     return SubmitBatch(instance, objects, count, handle, [&](Backend& backend, Task& task) {
         std::vector<kv::KVBuffer> buffers;
+        std::vector<size_t> objectIndices;
         std::shared_lock lock(backend.mutex);
         for (size_t i = 0; i < count; ++i) {
             const size_t start = buffers.size();
@@ -235,10 +311,9 @@ int32_t SubmitIo(void* instance, const mc_store_object* objects, size_t count, v
                 continue;
             }
             result = resultForSize(bytes);
-            task.objectIndices.insert(task.objectIndices.end(), buffers.size() - start, i);
+            objectIndices.insert(objectIndices.end(), buffers.size() - start, i);
         }
-        if (buffers.empty()) return kv::Status::OK();
-        return (backend.client.get()->*submit)(buffers, task.id, backend.options);
+        return SubmitChunked<submit>(backend, buffers, objectIndices, task);
     });
 }
 
@@ -291,29 +366,44 @@ int32_t Wait(void* instance, void* handle, mc_store_result* results, size_t coun
     return Call([&]() -> int32_t {
         std::unique_ptr<Task> task(static_cast<Task*>(handle));
         auto& backend = *static_cast<Backend*>(instance);
-        kv::TaskResult completed;
-        kv::Status status;
-        if (task->id) status = backend.client->Wait(task->id, 0, completed);
-        if (count != task->results.size() || (count && !results)) return MC_STORE_INVALID;
-        std::copy(task->results.begin(), task->results.end(), results);
-        const bool perEntry = status.ok() || status.code == kv::StatusCode::PARTIAL_FAILED;
-        if (perEntry && completed.entryStatus.size() != task->objectIndices.size()) {
-            // Only submitted objects depend on the SDK results.
-            for (size_t index : task->objectIndices) results[index] = {MC_STORE_IO_ERROR, 0};
-            return MC_STORE_OK;
+        const bool validOutput = count == task->results.size() && (!count || results);
+        if (!validOutput) {
+            DrainSubTasks(*backend.client, task->subTasks);
+            return MC_STORE_INVALID;
         }
-        for (size_t i = 0; i < task->objectIndices.size(); ++i) {
-            const auto& raw = perEntry ? completed.entryStatus[i] : status;
-            auto& result = results[task->objectIndices[i]];
-            if (result.status != MC_STORE_OK) continue;
-            // Queries carry queryResult even without sizes. Only ENTRY_KEY_EXIST is a hit.
-            result.status = completed.queryResult && raw.code == kv::StatusCode::OK
-                                ? MC_STORE_MISSING
-                                : Code(raw);
-            if (result.status != MC_STORE_OK) {
-                result.actual_size = 0;
-            } else if (completed.queryResult && i < completed.queryResult->valueSizes.size()) {
-                result.actual_size = completed.queryResult->valueSizes[i];
+        std::copy(task->results.begin(), task->results.end(), results);
+        for (auto& sub : task->subTasks) {
+            kv::TaskResult completed;
+            kv::Status status;
+            if (sub.id != kv::kInvalidTaskId) {
+                status = backend.client->Wait(sub.id, 0, completed);
+                sub.id = kv::kInvalidTaskId;
+            }
+            const bool hasMissEntries =
+                status.code == kv::StatusCode::NOT_FOUND &&
+                completed.entryStatus.size() == sub.objectIndices.size() &&
+                std::any_of(completed.entryStatus.begin(), completed.entryStatus.end(),
+                            [](const kv::Status& item) { return !item.ok(); });
+            const bool perEntry =
+                status.ok() || status.code == kv::StatusCode::PARTIAL_FAILED || hasMissEntries;
+            if (perEntry && completed.entryStatus.size() != sub.objectIndices.size()) {
+                // Only submitted objects depend on the SDK results.
+                for (size_t index : sub.objectIndices) results[index] = {MC_STORE_IO_ERROR, 0};
+                continue;
+            }
+            for (size_t i = 0; i < sub.objectIndices.size(); ++i) {
+                const auto& raw = perEntry ? completed.entryStatus[i] : status;
+                auto& result = results[sub.objectIndices[i]];
+                if (result.status != MC_STORE_OK) continue;
+                // Queries carry queryResult even without sizes. Only ENTRY_KEY_EXIST is a hit.
+                result.status = completed.queryResult && raw.code == kv::StatusCode::OK
+                                    ? MC_STORE_MISSING
+                                    : Code(raw);
+                if (result.status != MC_STORE_OK) {
+                    result.actual_size = 0;
+                } else if (completed.queryResult && i < completed.queryResult->valueSizes.size()) {
+                    result.actual_size = completed.queryResult->valueSizes[i];
+                }
             }
         }
         return MC_STORE_OK;

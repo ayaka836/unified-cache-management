@@ -83,6 +83,7 @@ private:
 
     // One validated IO entry, already translated into NIDS arguments.
     struct Entry {
+        std::uint32_t kvnsid{0};
         std::uint64_t handle{0};
         std::uint64_t keyLow{0};
         std::uint64_t mrOffset{0};
@@ -90,21 +91,28 @@ private:
         std::uint32_t blockLength{0};
     };
 
-    // One client request; it maps to at most one ABI task.
+    // One ABI batch submission for entries sharing a resolved namespace ID.
+    struct AbiSubTask {
+        std::uint64_t nidsTaskId{kInvalidTaskId};
+        std::uint32_t kvnsid{0};
+        std::vector<std::size_t> entryIndices;
+    };
+
+    // One client request; entries/keys are grouped by resolved kvnsid at dispatch.
     struct Task {
         TaskId taskId{kInvalidTaskId};
         OpType opType{OpType::LOAD};
-        std::uint32_t kvnsid{0};
         // QUERY with IoContext::queryMatchMode == 1: report the longest existing
         // key prefix (nids_kv_exist_prefix) instead of per-key flags.
         bool usePrefixExist{false};
         std::function<Status()> prerequisite;
         std::vector<Entry> entries;
         std::vector<std::uint64_t> keys;
+        std::vector<std::uint32_t> keyNsids;
         std::vector<Status> entryStatus;
-        // The client submits one ABI task per request; batching inside the library
-        // is its business, and the request size is capped by maxIoCount_.
-        std::uint64_t nidsTaskId{kInvalidTaskId};
+        // One ABI task per distinct resolved kvnsid in the request; batching inside
+        // the library is its business, and the request size is capped by maxIoCount_.
+        std::vector<AbiSubTask> abiTasks;
         Status dispatchStatus{Status::OK()};
         Status resultStatus{Status::OK()};
         std::optional<QueryResult> queryResult;
@@ -161,12 +169,15 @@ private:
                       const IoContext& options);
     Status SubmitEntries(OpType opType, const std::vector<KVBuffer>& entries, TaskId& taskId,
                          const IoContext& options);
-    // Resolves the request namespace; empty options.kvns falls back to the configured id.
-    std::uint32_t ResolveKvnsid(const IoContext& options) const;
+    // Resolves key bytes and per-key namespace ID using KeyResolver; binary keys also
+    // honor an explicit IoContext::kvns override when provided.
+    Status ResolveKey(const CacheKey& key, const IoContext& options,
+                      ResolvedCacheKey& resolved) const;
     // Rejects requests above maxIoCount_; the client never splits a request.
     Status CheckIoCount(std::size_t count, const char* opName) const;
     // Translates one buffer into NIDS arguments, validating the registered region.
-    Status BuildEntry(const KVBuffer& buffer, std::uint64_t keyLow, Entry& entry) const;
+    Status BuildEntry(const KVBuffer& buffer, std::uint32_t kvnsid, std::uint64_t keyLow,
+                      Entry& entry) const;
     Status Enqueue(const TaskPtr& task);
 
     void WorkerLoop();
